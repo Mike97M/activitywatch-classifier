@@ -1,140 +1,123 @@
 # ActivityWatch Gemma Classifier
 
-An intelligent, non-destructive activity classification and active learning pipeline for [ActivityWatch](https://activitywatch.net/) powered by a calibrated fast classifier and Google's **Gemma E2B** oracle.
+Categorizes [ActivityWatch](https://activitywatch.net/) window and browser events locally. I built this because ActivityWatch's built-in regex rules weren't usually enough on their own, and I kept ending up with 40-50% unknown categories each day.
 
----
+A fast `scikit-learn` classifier handles routine events in a few milliseconds. When it isn't confident enough, it falls back to a local **Gemma 4 E2B** model and learns from the result so it doesn't have to ask twice.
 
-## Key Features
+![ActivityWatch Gemma Classifier web UI](docs/screenshot.png)
 
-- **Non-Destructive Operations**: Source ActivityWatch buckets (e.g. `aw-watcher-window_*`, `aw-watcher-web-*`) are **never modified in-place**. Events are cloned, enriched with classification metadata (`category`, `confidence`, `classified_by`, `reasoning`), and saved to a brand-new target bucket (e.g. `aw-classifier-categorized`).
-- **Two-Tier Architecture with Active Learning**:
-  - **Tier 1 (Fast Classifier)**: High-speed, calibrated text classifier (`SGDClassifier` with TF-IDF character/word n-grams) that predicts activity categories in milliseconds with probability confidence scores.
-  - **Tier 2 (Gemma E2B Oracle)**: When the fast classifier's confidence score drops below the confidence threshold (default `0.60`), **Gemma E2B** is automatically summoned to analyze the app, window title, and URL context.
-  - **Self-Improving Online Retraining**: Every activity classified by Gemma is added to the training set, immediately retraining and improving the fast model.
-- **Human-in-the-Loop Feedback**: Interactive UI allows correcting any activity's category with a single click, instantly feeding the correction back into the model.
-- **Automatic PII & Personal Data Scrubbing**: Before training samples or classified activities are saved, an anonymizer removes login names (and their parts), hostnames, shell prompt identities (`user@host`), home paths, emails, phone numbers (including international), IBAN and card numbers, IPv4/IPv6/MAC addresses, API keys and secrets (`sk-…`, `ghp_…`, `AKIA…`, `*_API_KEY=…`), search queries (`?q=…` and "… - Google Search" titles), contact names, and URL tokens. Training samples also have chat and email window titles masked (contact names, subjects), keeping only words like "meeting" or "inbox"; your ActivityWatch output keeps the real titles. Add your own identifiers (real name, GitHub handle, other device names) with `ANONYMIZER_EXTRA_TERMS="Jane Doe,janedoe42,my-laptop"`. Existing training data is re-cleaned automatically the next time the app loads it.
-- **Two Gemma Backends**:
-  - `llama_server` (default): Native `llama.cpp` server started and managed automatically, with parallel slots and token logprobs for label confidence.
-  - `openai_compatible`: Any OpenAI-compatible `/v1/chat/completions` server (a llama-server on another machine, vLLM, LM Studio). Set the URL, key and model in Settings or via `OPENAI_COMPATIBLE_URL` / `OPENAI_API_KEY` / `GEMMA_MODEL`.
-  - If the server is unreachable, a built-in heuristic labels the activity instead. These fallback labels are never saved as training data.
-- **Modern Responsive Web UI**: Dashboard with live bucket discovery, category distribution chart, confidence tuning slider, and real-time activity stream.
-
----
-
-## Architecture
+## How it works
 
 ```
-                                    ┌────────────────────────┐
-                                    │ ActivityWatch Watchers │
-                                    │ (Window / Web Buckets) │
-                                    └───────────┬────────────┘
-                                                │ Read (Non-destructive)
-                                                ▼
-                                    ┌────────────────────────┐
-                                    │ Feature Extractor      │
-                                    │ (App, Title, Domain)   │
-                                    └───────────┬────────────┘
-                                                │
-                                                ▼
-                                    ┌────────────────────────┐
-                                    │ Fast Classifier Model  │
-                                    │ (TF-IDF + Log Loss)    │
-                                    └───────────┬────────────┘
-                                                │
-                                  Confidence >= Threshold?
-                                       /         \
-                             YES      /           \      NO (Uncertain)
-                                     /             \
-                                    ▼               ▼
-                        ┌──────────────────┐  ┌────────────────────────┐
-                        │ Fast Classifier  │  │   Gemma E2B Oracle     │
-                        │ Category Output  │  │  (Deep Understanding)  │
-                        └─────────┬────────┘  └───────────┬────────────┘
-                                  │                       │
-                                  │                       ├─► [Add to Training Set]
-                                  │                       │          │
-                                  │                       │          ▼
-                                  │                       │  [Retrain Fast Model]
-                                  │                       │
-                                  └───────────┬───────────┘
-                                              │
-                                              ▼
-                                 ┌──────────────────────────┐
-                                 │ Enriched Activity Event  │
-                                 │ (Category, Score, Tag)   │
-                                 └────────────┬─────────────┘
-                                              │
-                                              ▼
-                                 ┌──────────────────────────┐
-                                 │ New Target AW Bucket     │
-                                 │ aw-classifier-categorized│
-                                 └──────────────────────────┘
+ActivityWatch buckets (window / web)
+        │  read-only
+        ▼
+Feature extractor (app, title, domain)
+        │
+        ▼
+Fast classifier (TF-IDF + SGDClassifier)
+        │
+   confident? ── yes ──► keep label
+        │
+        no (< threshold, default 0.60)
+        ▼
+Gemma 4 E2B (local llama-server or OpenAI-compatible API)
+        │
+        ├──► add to training set & retrain fast model
+        ▼
+Write enriched event to target bucket (aw-classifier-categorized)
 ```
 
----
+- Your raw buckets (`aw-watcher-window_*`, `aw-watcher-web-*`) are read-only. Classified events go into a separate `aw-classifier-categorized` bucket (with `category`, `confidence`, `classified_by`, and `reasoning` fields attached) that you can delete and regenerate whenever you want.
+- After a run, it syncs its category tree into ActivityWatch's `classes`, `category_sets`, and `active_set_ids` settings. Before doing this the first time, it backs up your existing settings to `data/aw_categories_backup.json` (you can restore them by POSTing each key back to `/api/0/settings/<key>`).
+- High-confidence Gemma labels, along with any one-click corrections you make in the web UI, get added to the training set so the fast classifier picks up your habits over time.
+- Before saving anything to the training set or target bucket, [anonymizer.py](anonymizer.py) strips common PII and secrets (emails, phone numbers, IPs/MACs, usernames, hostnames, home paths, search queries, API keys, URL tokens, and bank/card numbers). In training samples, chat and email window titles are also masked down to generic keywords like `meeting` or `inbox` (the target bucket keeps the real titles). You can add custom terms like your name or machine names with `ANONYMIZER_EXTRA_TERMS="Jane Doe,janedoe42,my-laptop"`, and existing training data is re-scrubbed automatically on load.
 
-## How Gemma Runs
+### Example output & categories
 
-Gemma runs **locally** — nothing leaves your machine with the default backend:
-- **`llama_server` (default)**: the app downloads a pinned, SHA256-verified `llama-server` binary from the official llama.cpp releases into `bin/` and manages the process itself (4 parallel slots). Label confidence comes from token log-probabilities.
-- **`openai_compatible`**: point it at a server you run elsewhere, e.g. llama-server on a machine with more cores or a GPU.
-- No Docker or third-party services needed.
-- **GPU (Vulkan)**: when the machine has a GPU (`/dev/dri/renderD*`), the app uses llama.cpp's Vulkan build and puts the whole model on the GPU. On an Intel Arc iGPU, prompt reading was ~4x faster than 12 CPU threads (1806 vs 426 tokens/s). Override with `LLAMA_BACKEND=cpu|vulkan`; `LLAMA_GPU_LAYERS` (default 99), `LLAMA_THREADS` / `LLAMA_THREADS_BATCH` (default 8 / 12, capped at the CPU count) and `LLAMA_CACHE_RAM_MIB` (default 1024) tune it further.
-- **Use an existing llama-server**: set `LLAMA_SERVER_URL=http://host:port` and the app uses that server instead of starting its own, e.g. when the app runs in a VM without GPU access and llama-server runs on the host (from a Lima VM: `LLAMA_SERVER_URL=http://host.lima.internal:8088`).
-- **Direct download from the script**:
-  ```bash
-  # Download Gemma 4 E2B Instruct GGUF weights directly into models/ (Standard Q4_K_M ~3.1 GB)
-  uv run python main.py download-gemma --variant standard
+An event written to `aw-classifier-categorized` keeps the original fields (`app`, `title`, `url`) and adds the classification metadata:
 
-  # Or download the lightweight Gemma 4 E2B variant (Q3_K_M ~2.5 GB)
-  uv run python main.py download-gemma --variant light
-  ```
-  *(You can also click the download button inside the Web UI Settings panel).*
+```json
+{
+  "app": "Brave-browser",
+  "title": "Pull Request #42 - my-repo - Brave",
+  "url": "https://github.com/org/my-repo/pull/42",
+  "category": "Development",
+  "subcategory": "Git & Code Review",
+  "full_category": "Development > Git & Code Review",
+  "category_hierarchy": ["Development", "Git & Code Review"],
+  "confidence": 0.96,
+  "classified_by": "gemma_e2b (llama_server)",
+  "reasoning": "Reviewing a GitHub pull request",
+  "source_bucket": "aw-watcher-web-brave_myhost"
+}
+```
 
----
+Out of the box, events are sorted into 14 top-level categories (see `DEFAULT_TAXONOMY` in [config.py](config.py), or edit categories in the web UI Settings):
 
-## Quickstart with `uv`
+- **Development**: `Coding & IDE`, `DevOps & Terminal`, `Git & Code Review`, `Documentation & API`, `Debugging & Testing`
+- **Communication**: `Team Chat`, `Email`, `Calls & Meetings`
+- **Browsing & Research**: `Search & Exploration`, `AI & Research`, `Technical Articles & Papers`, `Shopping & E-Commerce`
+- **Productivity & Planning**: `Notes & Knowledge Base`, `Task & Project Management`, `Docs & Spreadsheets`
+- **Media & Entertainment**: `Video & Streaming`, `Music & Audio`, `Gaming`
+- **System & Admin**: `OS & Desktop Settings`, `Hardware & System Monitor`, `Package Management`
+- Plus **Career & Jobs**, **Education & Learning**, **Finance & Banking**, **Travel & Navigation**, **Health & Fitness**, **Home & Personal Admin**, **Social Media**, and **Uncategorized**.
 
-### 1. Requirements & Setup
+## Running Gemma locally
 
-Make sure `uv` is installed and an ActivityWatch instance is running.
+By default, nothing leaves your machine. Two backends are supported:
+
+- `llama_server` (default) downloads a pinned, SHA256-verified `llama-server` binary from official `llama.cpp` releases into `bin/` and manages the process for you (4 parallel slots, using token logprobs for confidence). No Docker required.
+- `openai_compatible` points at any `/v1/chat/completions` endpoint (a remote `llama-server`, vLLM, LM Studio, etc.) configured via the UI settings or `OPENAI_COMPATIBLE_URL`, `OPENAI_API_KEY`, and `GEMMA_MODEL`.
+
+If the LLM backend isn't reachable, a built-in rule heuristic labels events instead. Those fallback labels are never added to the training set.
+
+### GPU & remote server options
+
+- If `/dev/dri/renderD*` is present, the app grabs the Vulkan build of `llama.cpp` and offloads the model to the GPU (on an Intel Arc iGPU, prompt processing runs at ~1800 tok/s vs. ~425 tok/s across 12 CPU threads). You can tune this with `LLAMA_BACKEND=cpu|vulkan`, `LLAMA_GPU_LAYERS` (default `99`), `LLAMA_THREADS` / `LLAMA_THREADS_BATCH` (defaults `8` / `12`, capped at core count), and `LLAMA_CACHE_RAM_MIB` (default `1024`).
+- If you already have `llama-server` running somewhere else, set `LLAMA_SERVER_URL=http://host:port` instead of letting the app spawn its own. This is useful if the app runs inside a VM without GPU passthrough while `llama-server` runs on the host (e.g. `LLAMA_SERVER_URL=http://host.lima.internal:8088`).
+
+## Getting started
+
+You'll need [uv](https://docs.astral.sh/uv/) and a running ActivityWatch instance.
+
+### 1. Install dependencies
 
 ```bash
-cd path/to/activitywatch-classifier
-
-# uv automatically locks and installs dependencies when running
 uv sync
 ```
 
-### 2. Download Gemma Weights Locally
+### 2. Download the Gemma weights
 
 ```bash
-uv run python main.py download-gemma
+# Standard Q4_K_M quantization (~3.1 GB), placed in models/
+uv run python main.py download-gemma --variant standard
+
+# Or the smaller Q3_K_M quantization (~2.5 GB)
+uv run python main.py download-gemma --variant light
 ```
 
-### 3. Launch the Web UI
+*(You can also download the model from the Settings tab in the web UI.)*
+
+### 3. Start the web UI
 
 ```bash
 uv run python main.py serve
 ```
-Open **[http://localhost:5000](http://localhost:5000)** in your browser.
 
-The server binds to `127.0.0.1` only. To reach it from another device, set `WEB_HOST=0.0.0.0` and add the name/IP you'll use to `WEB_ALLOWED_HOSTS` (e.g. `WEB_ALLOWED_HOSTS=localhost,127.0.0.1,192.168.1.20`). There is no login, so only do this on a network you trust.
+Open [http://localhost:5000](http://localhost:5000), pick the source buckets you want to classify, adjust the confidence threshold if needed, and start a run.
 
-- Select source buckets to clone from (e.g. `aw-watcher-window_<hostname>`).
-- Adjust the **Confidence Threshold** slider (default: `0.60`).
-- Click **"Start Non-Destructive Cloning & Gemma Classification"**.
-- View category distribution graphs, confidence metrics, and inspect the new bucket!
+By default the server binds to `127.0.0.1`. To access it from another machine on your network, set `WEB_HOST=0.0.0.0` and list the allowed hostnames/IPs in `WEB_ALLOWED_HOSTS` (e.g. `WEB_ALLOWED_HOSTS=localhost,127.0.0.1,192.168.1.20`). There's no authentication, so only expose it on a trusted network.
 
-### 4. CLI Usage
+### 4. CLI usage
 
-You can also run classification or check status directly from the terminal with `uv`:
+If you don't want the web UI, you can run everything from the terminal:
 
 ```bash
-# Check connection to ActivityWatch, classifier state, and local Gemma model
+# Check ActivityWatch connection, classifier state, and local model status
 uv run python main.py status
 
-# Run non-destructive cloning & classification
+# Classify events from specific buckets
 uv run python main.py run \
   --source aw-watcher-window_<hostname> aw-watcher-web-brave_<hostname> \
   --target aw-classifier-categorized \
@@ -143,53 +126,41 @@ uv run python main.py run \
   --backend llama_server
 ```
 
-### 5. Benchmark
+## Benchmarking & tests
 
-`bench/cases.jsonl` holds 146 synthetic, labelled activities (about 4 per subcategory, with URLs). The runner sends them through the production path (anonymizer, then rules, then the LLM) and reports LLM accuracy on the cases the rules don't cover, end-to-end accuracy, speed, and how many right/wrong labels each confidence threshold would learn:
+`bench/cases.jsonl` has 146 synthetic labeled activities (~4 per subcategory, including URLs). The benchmark runs them through the full pipeline (`anonymizer → rules → LLM`) and prints rule vs. LLM accuracy, latency, and precision at different confidence cutoffs:
 
 ```bash
-uv run python bench/run_benchmark.py                 # production JSON mode
+uv run python bench/run_benchmark.py                 # default JSON mode
 uv run python bench/run_benchmark.py --mode options  # option-probability readout
-uv run python bench/run_benchmark.py --corrections   # also use your own UI corrections (stay local)
+uv run python bench/run_benchmark.py --corrections   # include your local UI corrections
 ```
 
-`bench/decision_models.py` runs small "decision" classifiers (JevK5-Lite, Laya) on the same cases and inputs; see its docstring for the separate environment it needs (torch/transformers are not app dependencies).
+`bench/decision_models.py` tests small decision classifiers (JevK5-Lite, Laya) against the same cases; check its docstring for setup since `torch` and `transformers` aren't installed in the main project environment.
 
-### 6. Automated Tests
+To run the test suite:
 
 ```bash
 uv run pytest tests/ -v
 ```
 
----
-
-## Safety & Non-Destructive Guarantee
-
-ActivityWatch stores your personal productivity data. This application strictly guarantees:
-1. **Zero in-place modification**: It only issues `GET` requests to source buckets.
-2. **Dedicated target bucket**: All classified data is created in a separate bucket (`POST /api/0/buckets/<new_id>`).
-3. You can safely inspect, re-run, or delete the target bucket at any time without impacting your raw ActivityWatch logs.
-4. **One exception — ActivityWatch categories**: after each run the classifier's taxonomy replaces the `classes`, `category_sets` and `active_set_ids` settings in ActivityWatch. Before the first overwrite your original settings are saved to `data/aw_categories_backup.json`; restore them by POSTing each key back to `/api/0/settings/<key>`.
-
----
-
 ## License
 
-This project is released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE).
 
-### Third-Party Licenses
+### Third-party licenses
 
-This project uses, downloads, or talks to the following tools. Each keeps its own license:
+Model weights and `llama-server` binaries are downloaded on demand and aren't redistributed in this repo. External tools, weights, and libraries keep their own licenses:
 
 | Component | How it's used | License |
 |---|---|---|
-| [ActivityWatch](https://activitywatch.net/) | Accessed through its local REST API (no code bundled) | MPL-2.0 |
+| [ActivityWatch](https://activitywatch.net/) | Local REST API (no code bundled) | MPL-2.0 |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) (`llama-server`) | Prebuilt binary downloaded into `bin/` | MIT |
-| [Gemma 4 E2B](https://huggingface.co/google/gemma-4-E2B-it) weights (GGUF by Unsloth) | Downloaded into `models/` | Apache-2.0 |
-| FastAPI, Pydantic, pytest | Python dependencies | MIT |
-| Uvicorn, scikit-learn, NumPy, SciPy, HTTPX, joblib | Python dependencies | BSD-3-Clause |
-| Requests, python-multipart, huggingface-hub | Python dependencies | Apache-2.0 |
-| Tailwind CSS, Chart.js | Web UI, loaded from CDN | MIT |
-| Font Awesome Free | Web UI icons, loaded from CDN | Icons CC BY 4.0, fonts SIL OFL 1.1, code MIT |
+| [Gemma 4 E2B](https://huggingface.co/google/gemma-4-E2B-it) (GGUF by Unsloth) | Weights downloaded into `models/` | Apache-2.0 |
+| FastAPI, Pydantic, pytest | Python dependencies ([`pyproject.toml`](pyproject.toml)) | MIT |
+| Uvicorn, scikit-learn, NumPy, SciPy, HTTPX, joblib | Python dependencies ([`pyproject.toml`](pyproject.toml)) | BSD-3-Clause |
+| Requests, python-multipart, huggingface-hub | Python dependencies ([`pyproject.toml`](pyproject.toml)) | Apache-2.0 |
+| Tailwind CSS, Chart.js | Web UI (loaded from CDN) | MIT |
+| Font Awesome Free | Web UI icons (loaded from CDN) | Icons CC BY 4.0, fonts SIL OFL 1.1, code MIT |
 
-Model weights and binaries are downloaded on demand and are not redistributed in this repository. If you use another model (other GGUFs, or whatever an OpenAI-compatible server serves), its license and terms apply instead.
+If you swap in a different GGUF or point `openai_compatible` at another model, that model's license applies instead.
