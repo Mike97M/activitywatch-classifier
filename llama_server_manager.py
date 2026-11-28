@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Optional, Dict, Any
@@ -198,6 +199,7 @@ class LlamaServerManager:
         self.cache_ram_mib = cache_ram_mib
         self.process: Optional[subprocess.Popen] = None
         self._current_model_path: Optional[Path] = None
+        self._lock = threading.Lock()
 
     @property
     def root_url(self) -> str:
@@ -252,78 +254,85 @@ class LlamaServerManager:
         timeout: int = 45,
     ) -> str:
         """Ensure llama-server binary is present and server is actively running."""
-        if self.is_healthy():
+        with self._lock:
+            if self.is_healthy():
+                return self.base_url
+            if self.external_url:
+                raise RuntimeError(f"External llama-server at {self.external_url} (LLAMA_SERVER_URL) is not reachable.")
+
+            vulkan = use_vulkan()
+            binary_path = get_llama_server_binary()
+            if not binary_path:
+                binary_path = (
+                    download_llama_server(VULKAN_BIN_DIR, VULKAN_DOWNLOAD_URL, VULKAN_DOWNLOAD_SHA256)
+                    if vulkan
+                    else download_llama_server()
+                )
+
+            model_path = Path(model_path).resolve()
+            if not model_path.is_file():
+                raise FileNotFoundError(f"Model file not found: {model_path}")
+
+            # If a process was previously started by us and died, clean up
+            if self.process is not None and self.process.poll() is not None:
+                self.process = None
+
+            log_dir = Path(__file__).resolve().parent / "logs"
+            log_dir.mkdir(exist_ok=True)
+            log_file = log_dir / "llama-server.log"
+
+            cmd = self.build_command(binary_path, model_path, vulkan)
+
+            logger.info(
+                f"Starting native llama-server on port {self.port} with {self.n_parallel} slots "
+                f"({'Vulkan GPU' if vulkan else 'CPU'})..."
+            )
+            logger.info(f"Command: {' '.join(cmd)}")
+
+            with open(log_file, "a") as log_fp:
+                self.process = subprocess.Popen(
+                    cmd,
+                    stdout=log_fp,
+                    stderr=subprocess.STDOUT,
+                    cwd=str(binary_path.parent),
+                    start_new_session=True,
+                )
+
+            self._current_model_path = model_path
+
+            if wait_ready:
+                start_t = time.time()
+                logger.info("Waiting for llama-server to load model and report healthy...")
+                while time.time() - start_t < timeout:
+                    if self.is_healthy():
+                        elapsed = time.time() - start_t
+                        logger.info(f"llama-server is online and healthy after {elapsed:.1f}s.")
+                        return self.base_url
+                    if self.process.poll() is not None:
+                        code = self.process.returncode
+                        raise RuntimeError(f"llama-server exited prematurely with code {code}. Check {log_file}")
+                    time.sleep(0.5)
+
+                raise TimeoutError(f"llama-server did not become healthy within {timeout}s. Check {log_file}")
+
             return self.base_url
-        if self.external_url:
-            raise RuntimeError(f"External llama-server at {self.external_url} (LLAMA_SERVER_URL) is not reachable.")
-
-        vulkan = use_vulkan()
-        binary_path = get_llama_server_binary()
-        if not binary_path:
-            binary_path = (
-                download_llama_server(VULKAN_BIN_DIR, VULKAN_DOWNLOAD_URL, VULKAN_DOWNLOAD_SHA256)
-                if vulkan
-                else download_llama_server()
-            )
-
-        model_path = Path(model_path).resolve()
-        if not model_path.is_file():
-            raise FileNotFoundError(f"Model file not found: {model_path}")
-
-        # If a process was previously started by us and died, clean up
-        if self.process is not None and self.process.poll() is not None:
-            self.process = None
-
-        log_dir = Path(__file__).resolve().parent / "logs"
-        log_dir.mkdir(exist_ok=True)
-        log_file = log_dir / "llama-server.log"
-
-        cmd = self.build_command(binary_path, model_path, vulkan)
-
-        logger.info(
-            f"Starting native llama-server on port {self.port} with {self.n_parallel} slots "
-            f"({'Vulkan GPU' if vulkan else 'CPU'})..."
-        )
-        logger.info(f"Command: {' '.join(cmd)}")
-
-        with open(log_file, "a") as log_fp:
-            self.process = subprocess.Popen(
-                cmd,
-                stdout=log_fp,
-                stderr=subprocess.STDOUT,
-                cwd=str(binary_path.parent),
-                start_new_session=True,
-            )
-
-        self._current_model_path = model_path
-
-        if wait_ready:
-            start_t = time.time()
-            logger.info("Waiting for llama-server to load model and report healthy...")
-            while time.time() - start_t < timeout:
-                if self.is_healthy():
-                    elapsed = time.time() - start_t
-                    logger.info(f"llama-server is online and healthy after {elapsed:.1f}s.")
-                    return self.base_url
-                if self.process.poll() is not None:
-                    code = self.process.returncode
-                    raise RuntimeError(f"llama-server exited prematurely with code {code}. Check {log_file}")
-                time.sleep(0.5)
-
-            raise TimeoutError(f"llama-server did not become healthy within {timeout}s. Check {log_file}")
-
-        return self.base_url
 
     def stop(self):
         """Stop managed llama-server process."""
-        if self.process is not None and self.process.poll() is None:
-            logger.info(f"Stopping llama-server (PID {self.process.pid})...")
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-            self.process = None
+        # ensure_server holds the lock while a model loads (up to its timeout); don't wait that out on shutdown.
+        locked = self._lock.acquire(timeout=2)
+        try:
+            if self.process is not None and self.process.poll() is None:
+                logger.info(f"Stopping llama-server (PID {self.process.pid})...")
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                self.process = None
+        finally:
+            if locked:
+                self._lock.release()
 
     def get_status(self) -> Dict[str, Any]:
         """Return server status metadata."""

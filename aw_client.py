@@ -2,6 +2,7 @@
 
 import json
 import logging
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -12,6 +13,7 @@ from config import (
     DEFAULT_CLIENT_NAME,
     DEFAULT_TARGET_BUCKET_ID,
     DEFAULT_TARGET_BUCKET_TYPE,
+    parse_domain,
 )
 
 logger = logging.getLogger("aw_client")
@@ -26,8 +28,25 @@ class AWClient:
         self._headers = {"Host": "localhost:5600", "User-Agent": "aw-classifier/1.0"}
         self._bucket_summary_cache: Dict[str, Any] = {}
         self._buckets_cache: Optional[Tuple[float, Dict[str, Dict[str, Any]]]] = None
+        self._client_lock = threading.Lock()
+        self._http_client: Optional[httpx.Client] = None
         if not self.base_url:
             self.auto_detect_server()
+
+    def _get_client(self) -> httpx.Client:
+        with self._client_lock:
+            if self._http_client is None or self._http_client.is_closed:
+                self._http_client = httpx.Client(timeout=30.0)
+            return self._http_client
+
+    def close(self) -> None:
+        with self._client_lock:
+            if self._http_client is not None and not self._http_client.is_closed:
+                try:
+                    self._http_client.close()
+                except Exception:
+                    pass
+                self._http_client = None
 
     def auto_detect_server(self) -> Optional[str]:
         """Try candidates to locate the active ActivityWatch server."""
@@ -52,10 +71,9 @@ class AWClient:
         if "headers" in kwargs:
             headers.update(kwargs.pop("headers"))
         url = f"{self.base_url.rstrip('/')}{path}"
-        with httpx.Client(timeout=30.0) as client:
-            resp = client.request(method, url, headers=headers, **kwargs)
-            resp.raise_for_status()
-            return resp
+        resp = self._get_client().request(method, url, headers=headers, **kwargs)
+        resp.raise_for_status()
+        return resp
 
     def get_info(self) -> Dict[str, Any]:
         """Fetch ActivityWatch server status and info."""
@@ -400,7 +418,6 @@ class AWClient:
             return True
 
         from datetime import timedelta
-        from urllib.parse import urlparse
         from afk_filter import parse_iso_timestamp, to_iso_timestamp
 
         window_bucket = f"aw-watcher-window_{host}"
@@ -475,13 +492,9 @@ class AWClient:
             # only categorizes window titles from aw-watcher-window. When a browser event carries a URL,
             # append the domain tag so native regex rules matching domains/URLs match directly.
             if url_val:
-                try:
-                    test_url = url_val if "://" in url_val else f"https://{url_val}"
-                    parsed_netloc = urlparse(test_url).netloc.split(":")[0].lower()
-                    if parsed_netloc and parsed_netloc not in d["title"].lower():
-                        d["title"] = f"{d['title']} [{parsed_netloc}]"
-                except Exception:
-                    pass
+                parsed_netloc, _ = parse_domain(url_val)
+                if parsed_netloc and parsed_netloc not in d["title"].lower():
+                    d["title"] = f"{d['title']} [{parsed_netloc}]"
 
             window_events.append({
                 "timestamp": e.get("timestamp"),

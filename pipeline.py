@@ -34,6 +34,16 @@ _URL_MATCH_SLACK = timedelta(seconds=2)
 DEFERRED = "deferred"
 
 
+def _norm_ts(ts: Any) -> str:
+    """Normalize ISO timestamp for deduplication (+00:00 vs Z), falling back to str(ts)."""
+    if not ts:
+        return ""
+    try:
+        return to_iso_timestamp(parse_iso_timestamp(ts))
+    except Exception:
+        return str(ts)
+
+
 def web_app_slug(source_id: str) -> str:
     """App name for events of buckets that record none (browser web watchers), from the bucket ID."""
     s = source_id.lower()
@@ -375,18 +385,19 @@ class ClassificationPipeline:
         # If an event timestamp is already present in target_bucket_id, skip re-classifying it
         if not force_reclassify and all_events_to_classify:
             try:
-                existing_timestamps = set(
-                    self.aw_client.get_existing_target_timestamps(
+                existing_timestamps = {
+                    _norm_ts(ts)
+                    for ts in self.aw_client.get_existing_target_timestamps(
                         target_bucket_id,
                         start=start_iso,
                         end=end_iso,
                     )
-                )
+                }
                 if existing_timestamps:
                     orig_len = len(all_events_to_classify)
                     all_events_to_classify = [
                         (s_id, ev) for s_id, ev in all_events_to_classify
-                        if str(ev.get("timestamp")) not in existing_timestamps
+                        if _norm_ts(ev.get("timestamp")) not in existing_timestamps
                     ]
                     already_categorized_skipped = orig_len - len(all_events_to_classify)
                     if already_categorized_skipped > 0:
@@ -877,6 +888,8 @@ class ClassificationPipeline:
             self.aw_client.insert_events(target_bucket_id, replacements)
             for event_id in old_ids:
                 self.aw_client.delete_event(target_bucket_id, event_id)
+            # No re-sync to the "classified" host: the deferred run already put these events there, a
+            # second insert would count their time twice, and ActivityWatch categorizes them by rules anyway.
         if new_samples:
             self.classifier.retrain_full()
         if replacements:

@@ -122,10 +122,10 @@ function checkEmbedMode() {
 }
 
 async function initApp() {
+  initChart();
   await fetchStatus();
   await checkActiveTasks();
   await fetchBuckets();
-  initChart();
   await loadTargetEvents();
 }
 
@@ -575,6 +575,16 @@ function toggleBackendOptions(backend) {
   document.getElementById("openai-options").classList.toggle("hidden", backend !== "openai_compatible");
 }
 
+// The server runs one task at a time and answers with the running one; don't adopt a task of another kind
+// (a download shown as a pipeline run blanks the chart when it ends).
+function busyWithOtherTask(data, taskType) {
+  if (data.status === "already_running" && data.task && data.task.task_type !== taskType) {
+    alert(`Another task (${data.task.task_type.replace("_", " ")}) is still running. Try again when it finishes.`);
+    return true;
+  }
+  return false;
+}
+
 async function runPipeline() {
   const checkboxes = document.querySelectorAll('input[name="source-bucket"]:checked');
   const sourceBucketIds = Array.from(checkboxes).map((cb) => cb.value);
@@ -638,6 +648,10 @@ async function runPipeline() {
     }
 
     const data = await res.json();
+    if (busyWithOtherTask(data, "pipeline_run")) {
+      hideTaskProgress();
+      return;
+    }
     if (data.task) {
       attachToRunningTask(data.task);
     } else if (data.results) {
@@ -663,6 +677,7 @@ async function classifyPending() {
       throw new Error(err.detail || "Request failed");
     }
     const data = await res.json();
+    if (busyWithOtherTask(data, "pipeline_run")) return;
     if (data.task) attachToRunningTask(data.task);
   } catch (err) {
     alert("Error classifying deferred activities: " + err.message);
@@ -688,6 +703,7 @@ async function resyncClassified() {
       throw new Error(err.detail || "Request failed");
     }
     const data = await res.json();
+    if (busyWithOtherTask(data, "pipeline_run")) return;
     if (data.task) attachToRunningTask(data.task);
   } catch (err) {
     alert("Error rebuilding the classified host: " + err.message);
@@ -968,6 +984,7 @@ function refreshChart() {
 }
 
 function updateChart(dist) {
+  if (!categoryChart) return;
   const labels = Object.keys(dist);
   const data = Object.values(dist);
   const total = data.reduce((a, b) => a + b, 0);
@@ -1260,6 +1277,12 @@ async function downloadGemmaFromUI(variant) {
     }
 
     const data = await res.json();
+    if (busyWithOtherTask(data, "download_gemma")) {
+      details.textContent = "Another task is running; download not started.";
+      btn1.disabled = false;
+      btn2.disabled = false;
+      return;
+    }
     if (data.task_id) {
       pollDownloadTask(data.task_id);
     } else if (data.status === "success") {

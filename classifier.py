@@ -27,6 +27,7 @@ from config import (
     MODEL_PATH,
     TRAINING_DATA_PATH,
     flatten_taxonomy,
+    parse_domain,
     split_category_path,
 )
 
@@ -272,25 +273,16 @@ class FastClassifier:
         path_words: List[str] = []
 
         if url:
+            domain, root_domain = parse_domain(url)
             try:
                 test_url = url if "://" in url else f"https://{url}"
                 parsed = urlparse(test_url)
-                netloc = parsed.netloc.lower().split(":")[0]
-                domain = netloc
-
-                parts = netloc.split(".")
-                if len(parts) >= 2:
-                    root_domain = ".".join(parts[-2:])
-                else:
-                    root_domain = netloc
-
                 for segment in parsed.path.lower().split("/"):
                     seg = segment.strip()
                     if len(seg) >= 3 and not re.match(r"^[0-9a-f\-]+$", seg) and not seg.isdigit():
                         path_words.append(seg)
             except Exception:
-                domain = ""
-                root_domain = ""
+                pass
 
         path_str = " ".join(path_words[:6])
         return f"app:{app} package:{package} domain:{domain} root_domain:{root_domain} path:{path_str} title:{title} url:{url}"
@@ -647,7 +639,7 @@ class FastClassifier:
             return False
 
     def save_model(self):
-        """Serialize model weights and vectorizer."""
+        """Serialize model weights and vectorizer atomically."""
         try:
             state = {
                 "vectorizer": self.vectorizer,
@@ -655,7 +647,10 @@ class FastClassifier:
                 "categories": self.categories,
                 "is_trained": self.is_trained,
             }
-            joblib.dump(state, self.model_path)
+            self.model_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.model_path.with_suffix(self.model_path.suffix + ".tmp")
+            joblib.dump(state, tmp)
+            os.replace(tmp, self.model_path)
             logger.info(f"Classifier saved to {self.model_path}")
         except Exception as e:
             logger.warning(f"Could not save model to {self.model_path}: {e}")

@@ -142,3 +142,19 @@ def test_prompt_and_fallback_agree_with_rules_on_ai_and_terminal_tools():
     assert res["full_category"] == "Browsing & Research > AI & Research"
     res = oracle._smart_heuristic_classify("firefox", "Notebook", "https://colab.research.google.com/x", oracle.taxonomy)
     assert res["category"] == "Development"
+
+
+def test_grammar_cached_and_email_word_boundary():
+    oracle = GemmaOracle(backend="openai_compatible", openai_url=OFFLINE_URL)
+    tax = {"Development": ["Coding & IDE"]}
+    g1 = oracle._build_grammar(tax)
+    g2 = oracle._build_grammar(tax)
+    assert g1 == g2
+    assert len(oracle._grammar_cache) == 1
+
+    # "Daily Mail" should not be misclassified as Communication > Email
+    res = oracle._smart_heuristic_classify("firefox", "Daily Mail News", "https://dailymail.co.uk/news", oracle.taxonomy)
+    assert res["category"] != "Communication"
+    # ...while a "Mail" app and mail.<domain> webmail still are
+    assert oracle._smart_heuristic_classify("Mail", "Messages", None, oracle.taxonomy)["subcategory"] == "Email"
+    assert oracle._smart_heuristic_classify("firefox", "Messages", "https://mail.example.com/", oracle.taxonomy)["subcategory"] == "Email"

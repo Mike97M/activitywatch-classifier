@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from config import DATA_DIR
+from config import DATA_DIR, parse_domain
 
 PRIVATE_TERMS_FILE = DATA_DIR / "private_terms.txt"
 
@@ -363,8 +363,7 @@ class TextAnonymizer:
         Your ActivityWatch output keeps the real titles; only what is learned and saved is masked.
         """
         cleaned = self.sanitize_event_data(data)
-        url = str(cleaned.get("url") or "")
-        domain = urlparse(url if "://" in url else f"https://{url}").netloc.split(":")[0] if url else ""
+        domain, _ = parse_domain(str(cleaned.get("url") or ""))
         app = f"{cleaned.get('app') or ''} {cleaned.get('package') or ''}"
         if cleaned.get("title") and is_private_title_source(app, domain):
             cleaned["title"] = _mask_private_title(str(cleaned["title"]))

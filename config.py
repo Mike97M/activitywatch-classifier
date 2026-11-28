@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 # Base Paths
 BASE_DIR = Path(__file__).resolve().parent
@@ -123,6 +124,23 @@ def split_category_path(path: str) -> Tuple[str, str]:
         parts = path.split(" > ", 1)
         return parts[0].strip(), parts[1].strip()
     return path.strip(), "General"
+
+
+def parse_domain(url: Optional[str]) -> Tuple[str, str]:
+    """Extract (domain, root_domain) in lowercase from a URL, or ('', '') if invalid."""
+    if not url:
+        return "", ""
+    try:
+        raw = url.strip()
+        parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+        netloc = parsed.netloc.lower().split(":")[0]
+        if not netloc:
+            return "", ""
+        parts = netloc.split(".")
+        root = ".".join(parts[-2:]) if len(parts) >= 2 else netloc
+        return netloc, root
+    except Exception:
+        return "", ""
 
 
 # Active Learning & Fast Classifier Thresholds

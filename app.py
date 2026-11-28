@@ -1,5 +1,6 @@
 """FastAPI Backend for ActivityWatch Classifier & Active Learning UI."""
 
+from contextlib import asynccontextmanager
 import logging
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
@@ -25,6 +26,7 @@ from config import (
     WEB_ALLOWED_HOSTS,
     WEB_HOST,
     WEB_PORT,
+    flatten_taxonomy,
 )
 from gemma_oracle import GemmaOracle, download_gemma_weights
 from pipeline import ClassificationPipeline
@@ -33,7 +35,22 @@ from task_manager import task_manager
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("app")
 
-app = FastAPI(title="ActivityWatch Gemma Classifier", version="1.0.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    yield
+    try:
+        from llama_server_manager import llama_server
+        llama_server.stop()
+    except Exception as e:
+        logger.debug(f"Error stopping llama-server on shutdown: {e}")
+    for closeable in (aw_client, gemma_oracle):
+        try:
+            closeable.close()
+        except Exception:
+            pass
+
+
+app = FastAPI(title="ActivityWatch Gemma Classifier", version="1.0.0", lifespan=lifespan)
 
 # The UI is same-origin, so no CORS. Reject foreign Host headers (DNS rebinding) and
 # cross-site writes (CSRF: a page you visit could otherwise POST new LLM endpoints and run the pipeline).
@@ -198,7 +215,7 @@ def download_gemma_api(req: DownloadGemmaRequest, sync: bool = False) -> Dict[st
     )
 
     active = task_manager.get_active_task()
-    if active and active.task_type == "download_gemma":
+    if active:
         return {
             "status": "already_running",
             "task_id": active.id,
@@ -325,6 +342,9 @@ def update_settings(req: SettingsUpdateRequest) -> Dict[str, Any]:
     if oracle_kwargs:
         try:
             gemma_oracle.update_settings(**oracle_kwargs)
+            if "categories" in oracle_kwargs:
+                classifier.taxonomy = gemma_oracle.taxonomy
+                classifier.full_categories = sorted(flatten_taxonomy(classifier.taxonomy))
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -338,7 +358,7 @@ def run_pipeline(req: RunPipelineRequest, sync: bool = False) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="Must select at least one source bucket.")
 
     active_task = task_manager.get_active_task()
-    if active_task and active_task.task_type == "pipeline_run":
+    if active_task:
         return {
             "status": "already_running",
             "task_id": active_task.id,
@@ -404,6 +424,8 @@ def run_pipeline(req: RunPipelineRequest, sync: bool = False) -> Dict[str, Any]:
 
 class ClassifyPendingRequest(BaseModel):
     target_bucket_id: str = DEFAULT_TARGET_BUCKET_ID
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
     collect_training_data: bool = True
     max_streams: Optional[int] = None
 
@@ -412,7 +434,7 @@ class ClassifyPendingRequest(BaseModel):
 def classify_pending(req: ClassifyPendingRequest) -> Dict[str, Any]:
     """Label the events a deferred run left in the target bucket, as a tracked background task."""
     active_task = task_manager.get_active_task()
-    if active_task and active_task.task_type == "pipeline_run":
+    if active_task:
         return {"status": "already_running", "task_id": active_task.id, "task": active_task.to_dict()}
     task = task_manager.start_task(
         task_type="pipeline_run",
@@ -420,6 +442,8 @@ def classify_pending(req: ClassifyPendingRequest) -> Dict[str, Any]:
         metadata={"target_bucket_id": req.target_bucket_id, "mode": "classify_pending"},
         fn_kwargs={
             "target_bucket_id": req.target_bucket_id.strip() or DEFAULT_TARGET_BUCKET_ID,
+            "start_time": req.start_time,
+            "end_time": req.end_time,
             "collect_training_data": req.collect_training_data,
             "max_streams": req.max_streams,
         },
@@ -435,7 +459,7 @@ class ResyncClassifiedRequest(BaseModel):
 def resync_classified(req: ResyncClassifiedRequest) -> Dict[str, Any]:
     """Back up, delete and rebuild the 'classified' Activity-tab host buckets, as a tracked background task."""
     active_task = task_manager.get_active_task()
-    if active_task and active_task.task_type == "pipeline_run":
+    if active_task:
         return {"status": "already_running", "task_id": active_task.id, "task": active_task.to_dict()}
     task = task_manager.start_task(
         task_type="pipeline_run",

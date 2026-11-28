@@ -6,8 +6,9 @@ import logging
 import math
 import os
 import re
+import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import httpx
 
 from config import (
@@ -22,6 +23,7 @@ from config import (
     MODELS_DIR,
     OPENAI_API_KEY,
     OPENAI_COMPATIBLE_URL,
+    parse_domain,
 )
 from app_knowledge import app_knowledge
 
@@ -102,6 +104,27 @@ class GemmaOracle:
         self.openai_url = openai_url
         self.openai_key = openai_key
         self.local_gguf_path = local_gguf_path or LOCAL_GGUF_PATH or None
+        self._grammar_cache: Dict[Tuple[Tuple[str, Tuple[str, ...]], ...], str] = {}
+        self._client_lock = threading.Lock()
+        self._http_client: Optional[httpx.Client] = None
+
+    def _get_http_client(self) -> httpx.Client:
+        with self._client_lock:
+            if self._http_client is None or self._http_client.is_closed:
+                self._http_client = httpx.Client(
+                    timeout=float(os.environ.get("LLM_TIMEOUT", "45")),
+                    limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+                )
+            return self._http_client
+
+    def close(self) -> None:
+        with self._client_lock:
+            if self._http_client is not None and not self._http_client.is_closed:
+                try:
+                    self._http_client.close()
+                except Exception:
+                    pass
+                self._http_client = None
 
     def find_local_model_path(self) -> Optional[Path]:
         """Locate downloaded GGUF weights in models directory or custom path."""
@@ -148,6 +171,9 @@ class GemmaOracle:
         for k, v in kwargs.items():
             if hasattr(self, k) and v is not None:
                 setattr(self, k, v)
+        if kwargs.get("categories") is not None and kwargs.get("taxonomy") is None:
+            new_tax = {c: list(self.taxonomy.get(c, ["General Activity"])) for c in self.categories}
+            self.taxonomy = new_tax
 
     def classify_activity(
         self,
@@ -223,15 +249,7 @@ class GemmaOracle:
             tax_lines.append(f"- {cat}: [{sub_str}]")
         taxonomy_text = "\n".join(tax_lines)
 
-        parsed_domain = ""
-        if url:
-            try:
-                from urllib.parse import urlparse
-                test_url = url if "://" in url else f"https://{url}"
-                p = urlparse(test_url)
-                parsed_domain = p.netloc.lower().split(":")[0]
-            except Exception:
-                parsed_domain = ""
+        parsed_domain, _ = parse_domain(url)
 
         return (
             f"You are Gemma E2B, an expert activity classifier for ActivityWatch.\n"
@@ -276,6 +294,11 @@ class GemmaOracle:
         Removes the need for markdown/preamble tokens and guarantees one of the taxonomy
         pairs, which is both faster and more accurate than free-form generation.
         """
+        cache_key = tuple((cat, tuple(subs)) for cat, subs in taxonomy.items())
+        cached = self._grammar_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
         q_cat = self._gbnf_string("category")
         q_sub = self._gbnf_string("subcategory")
 
@@ -297,7 +320,9 @@ class GemmaOracle:
 
         rules.append('root ::= "{" ws pair ws "}"')
 
-        return "\n".join(rules)
+        grammar = "\n".join(rules)
+        self._grammar_cache[cache_key] = grammar
+        return grammar
 
     def _parse_llm_json(
         self, raw_text: str, taxonomy: Dict[str, List[str]]
@@ -369,21 +394,21 @@ class GemmaOracle:
                 payload["grammar"] = self._build_grammar(taxonomy)
             else:
                 payload["response_format"] = {"type": "json_object"}
-            with httpx.Client(timeout=float(os.environ.get("LLM_TIMEOUT", "45"))) as client:
-                resp = client.post(url, json=payload, headers=headers)
-                resp.raise_for_status()
-                data = resp.json()
-                msg = data["choices"][0]["message"]
-                content = (msg.get("content") or msg.get("reasoning_content") or "").strip()
-                parsed = self._parse_llm_json(content, taxonomy)
-                if parsed:
-                    conf = label_confidence_from_logprobs(
-                        (data["choices"][0].get("logprobs") or {}).get("content")
-                    )
-                    if conf is not None:
-                        parsed["confidence"] = round(conf, 4)
-                        parsed["confidence_source"] = "logprobs"
-                    return parsed
+            client = self._get_http_client()
+            resp = client.post(url, json=payload, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+            msg = data["choices"][0]["message"]
+            content = (msg.get("content") or msg.get("reasoning_content") or "").strip()
+            parsed = self._parse_llm_json(content, taxonomy)
+            if parsed:
+                conf = label_confidence_from_logprobs(
+                    (data["choices"][0].get("logprobs") or {}).get("content")
+                )
+                if conf is not None:
+                    parsed["confidence"] = round(conf, 4)
+                    parsed["confidence_source"] = "logprobs"
+                return parsed
         except Exception as e:
             logger.error(f"OpenAI-compatible call failed: {e}")
         return {}
@@ -396,27 +421,11 @@ class GemmaOracle:
         taxonomy: Dict[str, List[str]],
     ) -> Dict[str, Any]:
         """Granular heuristic classifier outputting Category and Subcategory with domain awareness."""
-        parsed_domain = ""
-        root_domain = ""
         url_clean = (url or "").strip().lower()
         title_clean = (title or "").strip().lower()
         app_clean = (app or "").strip().lower()
 
-        if url_clean:
-            try:
-                from urllib.parse import urlparse
-                test_url = url_clean if "://" in url_clean else f"https://{url_clean}"
-                p = urlparse(test_url)
-                netloc = p.netloc.lower().split(":")[0]
-                parsed_domain = netloc
-                parts = netloc.split(".")
-                if len(parts) >= 2:
-                    root_domain = ".".join(parts[-2:])
-                else:
-                    root_domain = netloc
-            except Exception:
-                parsed_domain = ""
-                root_domain = ""
+        parsed_domain, root_domain = parse_domain(url_clean)
 
         combined = f"{app_clean} {title_clean} {url_clean} {parsed_domain} {root_domain}".lower()
 
@@ -653,8 +662,10 @@ class GemmaOracle:
         elif any(sig in combined for sig in [
             "gmail", "mail.google", "mailbox.org", "app.mailbox.org", "account.mailbox.org",
             "outlook", "office365", "proton.me", "protonmail", "fastmail", "webmail", "roundcube",
-            "thunderbird", "k9mail", "evolution", "kmail", "yahoo mail", "mail.yahoo", "tutanota", "tuta.com", "mail"
-        ]):
+            "thunderbird", "k9mail", "evolution", "kmail", "yahoo mail", "mail.yahoo", "tutanota", "tuta.com",
+        ]) or bool(re.search(r"\b(?:e-?mail|inbox)\b", combined)) or bool(
+            re.search(r"\bmail\b", app_clean) or parsed_domain.startswith("mail.")
+        ):
             category = "Communication"
             subcategory = pick_sub("Communication", "Email")
             reason = "Detected email client or inbox"

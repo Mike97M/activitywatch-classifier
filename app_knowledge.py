@@ -7,11 +7,13 @@ and desktop applications with sparse window titles (e.g. Skyss, Vipps, Duolingo,
 import html
 import json
 import logging
+import os
 import re
+import threading
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
+import httpx
 
 from config import DATA_DIR
 
@@ -306,29 +308,34 @@ class AppKnowledgeResolver:
 
     def __init__(self, storage_path: Path = APP_KNOWLEDGE_FILE):
         self.storage_path = storage_path
+        self._lock = threading.RLock()
         self._cache: Dict[str, Dict[str, Any]] = {}
         self._load()
 
     def _load(self):
         """Load stored knowledge and merge with preseeded definitions."""
-        self._cache = dict(PRESEEDED_KNOWLEDGE)
-        if self.storage_path.exists():
-            try:
-                with open(self.storage_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if isinstance(data, dict):
-                        self._cache.update(data)
-            except Exception as e:
-                logger.warning(f"Failed to read app knowledge file {self.storage_path}: {e}")
+        with self._lock:
+            self._cache = dict(PRESEEDED_KNOWLEDGE)
+            if self.storage_path.exists():
+                try:
+                    with open(self.storage_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                        if isinstance(data, dict):
+                            self._cache.update(data)
+                except Exception as e:
+                    logger.warning(f"Failed to read app knowledge file {self.storage_path}: {e}")
 
     def _save(self):
-        """Save cached knowledge persistently."""
-        try:
-            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.storage_path, "w", encoding="utf-8") as f:
-                json.dump(self._cache, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            logger.warning(f"Failed to write app knowledge file {self.storage_path}: {e}")
+        """Save cached knowledge persistently using atomic replace."""
+        with self._lock:
+            try:
+                self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.storage_path.with_suffix(self.storage_path.suffix + ".tmp")
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self._cache, f, indent=2, ensure_ascii=False)
+                os.replace(tmp, self.storage_path)
+            except Exception as e:
+                logger.warning(f"Failed to write app knowledge file {self.storage_path}: {e}")
 
     def normalize_app_name(self, name: str) -> str:
         """Clean and normalize app string."""
@@ -345,21 +352,22 @@ class AppKnowledgeResolver:
         if not key:
             return None
 
-        # 1. Exact match
-        if key in self._cache:
-            return self._cache[key]
+        # 1. Exact match & partial match under lock
+        with self._lock:
+            if key in self._cache:
+                return self._cache[key]
 
-        # 2. Check partial word matches in cache
-        for k, val in self._cache.items():
-            if k == key or (len(key) > 3 and key in k) or (len(k) > 3 and k in key):
-                return val
+            for k, val in self._cache.items():
+                if k == key or (len(key) > 3 and key in k) or (len(k) > 3 and k in key):
+                    return val
 
-        # 3. Web Search resolution if enabled
+        # 3. Web Search resolution if enabled (outside lock during network I/O)
         if enable_search:
             info = self.search_web_for_app(app_name)
             if info:
-                self._cache[key] = info
-                self._save()
+                with self._lock:
+                    self._cache[key] = info
+                    self._save()
                 return info
 
         return None
@@ -376,49 +384,51 @@ class AppKnowledgeResolver:
         try:
             # First try DuckDuckGo Lite GET
             url = f"https://lite.duckduckgo.com/lite/?q={urllib.parse.quote(query)}"
-            req = urllib.request.Request(
+            resp = httpx.get(
                 url,
-                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"},
+                timeout=4.0,
+                follow_redirects=True,
             )
-            with urllib.request.urlopen(req, timeout=4.0) as resp:
-                text = resp.read().decode("utf-8", errors="ignore")
-                tds = re.findall(r"<td[^>]*>(.*?)</td>", text, re.DOTALL)
-                snippets = []
-                for t in tds:
-                    t_clean = re.sub(r"<[^>]+>", " ", html.unescape(t)).strip()
-                    t_clean = " ".join(t_clean.split())
-                    if (
-                        len(t_clean) > 30
-                        and "DuckDuckGo" not in t_clean
-                        and "Next >" not in t_clean
-                        and "Zero-click" not in t_clean
-                    ):
-                        snippets.append(t_clean)
-                        if len(snippets) >= 2:
-                            break
+            resp.raise_for_status()
+            text = resp.text
+            tds = re.findall(r"<td[^>]*>(.*?)</td>", text, re.DOTALL)
+            snippets = []
+            for t in tds:
+                t_clean = re.sub(r"<[^>]+>", " ", html.unescape(t)).strip()
+                t_clean = " ".join(t_clean.split())
+                if (
+                    len(t_clean) > 30
+                    and "DuckDuckGo" not in t_clean
+                    and "Next >" not in t_clean
+                    and "Zero-click" not in t_clean
+                ):
+                    snippets.append(t_clean)
+                    if len(snippets) >= 2:
+                        break
 
-                if snippets:
-                    summary = " ".join(snippets)[:250]
-                    logger.info(f"Discovered info for '{app_name}': {summary[:80]}...")
-                    return {
-                        "description": summary,
-                        "discovered_via": "web_search",
-                    }
+            if snippets:
+                summary = " ".join(snippets)[:250]
+                logger.info(f"Discovered info for '{app_name}': {summary[:80]}...")
+                return {
+                    "description": summary,
+                    "discovered_via": "web_search",
+                }
         except Exception as e:
             logger.debug(f"Search lookup failed for '{app_name}': {e}")
 
         # Secondary: Wikipedia search
         try:
             wiki_url = f"https://en.wikipedia.org/w/api.php?action=opensearch&search={urllib.parse.quote(app_name)}&limit=1&format=json"
-            req = urllib.request.Request(wiki_url, headers={"User-Agent": "aw-classifier/1.0"})
-            with urllib.request.urlopen(req, timeout=3.0) as resp:
-                data = json.loads(resp.read().decode())
-                if len(data) > 2 and data[2] and len(data[2][0]) > 20:
-                    summary = data[2][0][:250]
-                    return {
-                        "description": summary,
-                        "discovered_via": "wikipedia",
-                    }
+            resp = httpx.get(wiki_url, headers={"User-Agent": "aw-classifier/1.0"}, timeout=3.0)
+            resp.raise_for_status()
+            data = resp.json()
+            if len(data) > 2 and data[2] and len(data[2][0]) > 20:
+                summary = data[2][0][:250]
+                return {
+                    "description": summary,
+                    "discovered_via": "wikipedia",
+                }
         except Exception:
             pass
 

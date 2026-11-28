@@ -570,6 +570,7 @@ def test_defer_llm_then_classify_pending():
         replaced = mock_aw.insert_events.call_args[0][1]
         assert all(e["data"]["category"] == "Productivity" and "id" not in e for e in replaced)
         assert [c[0][1] for c in mock_aw.delete_event.call_args_list] == [100, 101]
+        mock_aw.sync_classified_host_bucket.assert_not_called()  # already on the host since the deferred run
         assert res["new_training_samples_added"] == 1
 
 
